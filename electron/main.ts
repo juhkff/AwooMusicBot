@@ -99,6 +99,8 @@ import {
 import { buildExternalApiState } from './external-api-state';
 import { createExternalApiServer } from './external-api-server';
 import { createObsOverlayHost } from './obs-overlay-host';
+import { createObsLyricsHost } from './obs-lyrics';
+import { listWindowsFonts } from './windows-fonts';
 import {
   classifyInternalRequest,
   createAppRendererUrlMatcher,
@@ -200,6 +202,11 @@ import {
   type BiliRoomConnectionState
 } from './bili-room-connection-policy';
 import { createAppConfigStore, type AppConfigLoadResult } from './app-config-store';
+import { isSongBlocked } from './blocked-songs';
+import { startLyricsMediaSession } from './lyrics-media-session';
+import { createNeteaseLyricsTimeline } from './netease-lyrics-timeline';
+import { createNeteaseLyricsLoader } from './netease-lyrics';
+import type { LyricsState, LyricsTrack, NeteaseLyricsResult } from '../src/lyrics';
 import {
   createDefaultAppConfig,
   normalizeRoomId,
@@ -639,6 +646,11 @@ process.on('unhandledRejection', (reason) => {
 });
 
 let overlayWindow: BrowserWindow | null = null;
+let lyricsWindow: BrowserWindow | null = null;
+let lyricsMediaSession: ReturnType<typeof startLyricsMediaSession> | null = null;
+let neteaseLyricsTimeline: { port: number; reader: ReturnType<typeof createNeteaseLyricsTimeline> } | null = null;
+let obsLyricsIdleTimer: ReturnType<typeof setTimeout> | null = null;
+const loadNeteaseLyrics = createNeteaseLyricsLoader();
 let overlayAlwaysOnTop = DEFAULT_OVERLAY_ALWAYS_ON_TOP;
 
 function getOverlayAlwaysOnTop(): boolean {
@@ -963,6 +975,82 @@ function createOverlayWindow() {
   });
 }
 
+function openLyricsWindow() {
+  if (lyricsWindow && !lyricsWindow.isDestroyed()) {
+    if (lyricsWindow.isMinimized()) lyricsWindow.restore();
+    lyricsWindow.focus();
+    return;
+  }
+  if (!overlayWindow || overlayWindow.isDestroyed()) return;
+  const overlay = overlayWindow.getBounds();
+  const { workArea } = screen.getDisplayMatching(overlay);
+  const minWidth = 320;
+  const minHeight = 270;
+  const gap = 12;
+  const right = overlay.x + overlay.width + gap;
+  const bottom = overlay.y + overlay.height + gap;
+  const rightSpace = workArea.x + workArea.width - right;
+  const leftSpace = overlay.x - gap - workArea.x;
+  const fitsRight = rightSpace >= minWidth;
+  const fitsLeft = leftSpace >= minWidth;
+  const width = Math.min(540, fitsRight ? rightSpace : fitsLeft ? leftSpace : workArea.width);
+  const height = Math.min(380, workArea.height);
+  const saved = appConfig.lyricsWindowBounds;
+  const display = saved && screen.getAllDisplays().find(({ workArea: area }) =>
+    Number.isSafeInteger(saved.width) && Number.isSafeInteger(saved.height)
+    && Number.isSafeInteger(saved.x) && Number.isSafeInteger(saved.y)
+    && saved.width >= minWidth && saved.height >= minHeight
+    && saved.x >= area.x && saved.y >= area.y
+    && saved.x + saved.width <= area.x + area.width
+    && saved.y + saved.height <= area.y + area.height);
+  const bounds = display ? {
+    x: saved.x, y: saved.y, width: saved.width, height: saved.height
+  } : {
+    width,
+    height,
+    x: Math.max(workArea.x, Math.min(workArea.x + workArea.width - width,
+      fitsRight ? right : fitsLeft ? overlay.x - width - gap : overlay.x)),
+    y: Math.max(workArea.y, Math.min(workArea.y + workArea.height - height,
+      fitsRight || fitsLeft ? overlay.y : bottom))
+  };
+  const win = new BrowserWindow({
+    ...bounds,
+    minWidth,
+    minHeight,
+    title: '嗷呜点歌机歌词',
+    backgroundColor: ADMIN_WINDOW_COLORS[normalizeUiColorMode(appConfig.uiColorMode)].background,
+    alwaysOnTop: getOverlayAlwaysOnTop(),
+    autoHideMenuBar: true,
+    show: false,
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.mjs'),
+      nodeIntegration: false,
+      contextIsolation: true,
+      sandbox: true
+    }
+  });
+  lyricsWindow = win;
+  lyricsMediaSession ??= startLyricsMediaSession();
+  flushPendingWritesAtSessionEnd(win);
+  win.on('page-title-updated', event => event.preventDefault());
+  const saveBounds = () => {
+    if (!win.isMinimized() && !win.isMaximized()) {
+      appConfig.lyricsWindowBounds = win.getBounds();
+      saveConfig();
+    }
+  };
+  win.on('move', saveBounds);
+  win.on('resize', saveBounds);
+  win.once('ready-to-show', () => {
+    if (!win.isDestroyed()) win.show();
+  });
+  win.once('closed', () => {
+    lyricsWindow = null;
+    if (!obsLyricsIdleTimer) stopLyricsMediaSession();
+  });
+  loadWindow(win, 'mode=electron&lyrics=true');
+}
+
 /** The height of .studio-titlebar in src/admin-ui.css. */
 const ADMIN_TITLE_BAR_HEIGHT = 36;
 const ADMIN_WINDOW_COLORS: Record<UiColorMode, { background: string; symbol: string }> = {
@@ -1137,6 +1225,72 @@ ipcMain.on('set-overlay-always-on-top', (event, value) => {
 });
 
 ipcMain.on('open-admin', (_event, tab) => createAdminWindow(tab));
+ipcMain.on('open-lyrics', event => {
+  if (!applicationQuitRequested && overlayWindow
+    && event.sender === overlayWindow.webContents && event.senderFrame === event.sender.mainFrame) {
+    openLyricsWindow();
+  }
+});
+
+function getLyricsTrack(): LyricsTrack | null {
+  const current = isPlayerConnected ? activePlayerSnapshot?.current : null;
+  if (!current?.title || applicationQuitRequested) return null;
+  return { player: getSelectedPlayerKey(), id: current.id, title: current.title, artist: current.artist || '' };
+}
+
+function stopLyricsMediaSession(): void {
+  if (obsLyricsIdleTimer) clearTimeout(obsLyricsIdleTimer);
+  obsLyricsIdleTimer = null;
+  lyricsMediaSession?.close();
+  lyricsMediaSession = null;
+  neteaseLyricsTimeline?.reader.close();
+  neteaseLyricsTimeline = null;
+}
+
+function readLyricsPlayback(track: LyricsTrack) {
+  const media = lyricsMediaSession?.read(track) ?? null;
+  if (track.player !== 'netease') return media;
+  const port = appConfig.sysConfig.NeteaseLyricsPort;
+  if (!neteaseLyricsTimeline || neteaseLyricsTimeline.port !== port) {
+    neteaseLyricsTimeline?.reader.close();
+    neteaseLyricsTimeline = { port, reader: createNeteaseLyricsTimeline(port) };
+  }
+  return neteaseLyricsTimeline.reader.read(track.id) ?? media;
+}
+
+function readObsLyricsPlayback(track: LyricsTrack) {
+  lyricsMediaSession ??= startLyricsMediaSession();
+  if (obsLyricsIdleTimer) obsLyricsIdleTimer.refresh();
+  else {
+    obsLyricsIdleTimer = setTimeout(() => {
+      obsLyricsIdleTimer = null;
+      if (!lyricsWindow) stopLyricsMediaSession();
+    }, 15_000);
+    obsLyricsIdleTimer.unref();
+  }
+  return readLyricsPlayback(track);
+}
+
+ipcMain.handle('lyrics-state', (event): LyricsState => {
+  if (!lyricsWindow || event.sender !== lyricsWindow.webContents || event.senderFrame !== event.sender.mainFrame) {
+    return { track: null, playback: null };
+  }
+  const track = getLyricsTrack();
+  return { track, playback: track ? readLyricsPlayback(track) : null };
+});
+ipcMain.handle('lyrics-system-fonts', event => {
+  if (!adminWindow || event.sender !== adminWindow.webContents || event.senderFrame !== event.sender.mainFrame) {
+    return [];
+  }
+  return listWindowsFonts();
+});
+ipcMain.handle('netease-lyrics', (event, id: unknown): Promise<NeteaseLyricsResult> | NeteaseLyricsResult => {
+  if (!lyricsWindow || event.sender !== lyricsWindow.webContents || event.senderFrame !== event.sender.mainFrame
+    || !isPlayerConnected || getSelectedPlayerKey() !== 'netease' || id !== activePlayerSnapshot?.current?.id) {
+    return { status: 'unavailable' };
+  }
+  return loadNeteaseLyrics(id);
+});
 ipcMain.on('set-window-color-mode', (event, mode) => {
   if (mode !== 'light' && mode !== 'dark') return;
   const win = BrowserWindow.fromWebContents(event.sender);
@@ -4507,11 +4661,20 @@ async function executePlayerCommand(
   command: string,
   song?: any
 ): Promise<PlayerOperationResult | null> {
+  // A serialized command may have been waiting when the streamer saved a ban.
+  if (song && isSongBlocked(song, appConfig.sysConfig.BlockedSongs)) return null;
   const playerKey = getSelectedPlayerKey();
   const result = await playerManager.execute(
     command as Parameters<PlayerManager['execute']>[0],
     song
   );
+  // The player can acknowledge an insertion after its request has been
+  // removed. Keep the native skip fallback, never re-register this old head.
+  if (command === 'InsertNext' && song && isSuccessfulPlayerResult(result)
+    && playerKey === getSelectedPlayerKey() && isSongBlocked(song, appConfig.sysConfig.BlockedSongs)) {
+    if (!connectorOwnsQqLogicalNext()) rememberCancelledNativeNext(song);
+    return null;
+  }
   const snapshot = result?.snapshot || activePlayerSnapshot;
   const hintInput = {
     playerKey,
@@ -5343,13 +5506,13 @@ async function tryRequestSong(
       ? `你已有 ${queued} 首歌在待播队列中，请等前面的歌播放后再点`
       : '';
   };
-  const rejectQueueLimit = async (reason: string): Promise<SongRequestResult> => {
+  const rejectRequest = async (reason: string): Promise<SongRequestResult> => {
     await addReject(user, reason, feedback);
     return { success: false, mode, keyword, message: reason };
   };
   // A viewer at the limit is refused before the search.
   const limitBeforeSearch = queueLimitReason();
-  if (limitBeforeSearch) return await rejectQueueLimit(limitBeforeSearch);
+  if (limitBeforeSearch) return await rejectRequest(limitBeforeSearch);
   updateRequestFeedback(feedback, 'waiting', '正在搜索歌曲，请稍候');
   const playerKey = getSelectedPlayerKey();
   const epoch = playerSelectionEpoch;
@@ -5389,15 +5552,23 @@ async function tryRequestSong(
       };
     }
 
+    const blocked = () => isSongBlocked(track, appConfig.sysConfig.BlockedSongs);
+    const blockedReason = '该歌曲已被主播禁播';
+    if (blocked()) return await rejectRequest(blockedReason);
     const avatarUrl = user.avatar || await avatarLookup;
     const coverUrl = track.coverUrl || (playerKey === 'netease'
       ? await getNcmSongCover(track.id)
       : '');
     if (playerChanged()) return await rejectChangedPlayer();
+    if (mode === 'interrupt' || mode === 'play_now') {
+      await waitForManagedPlayerActionSettlement();
+      if (playerChanged()) return await rejectChangedPlayer();
+    }
     // The queue may have changed during the search. Nothing awaits between
     // this check and the enqueue below.
+    if (blocked()) return await rejectRequest(blockedReason);
     const limitAfterSearch = queueLimitReason();
-    if (limitAfterSearch) return await rejectQueueLimit(limitAfterSearch);
+    if (limitAfterSearch) return await rejectRequest(limitAfterSearch);
     newSong = {
       RequestId: randomUUID(),
       Id: String(track.id),
@@ -5417,13 +5588,14 @@ async function tryRequestSong(
 
     if (mode === 'interrupt') {
       clearRecentQqGuardedCompletion();
-      await waitForManagedPlayerActionSettlement();
-      if (playerChanged()) return await rejectChangedPlayer();
-      if (currentPlayingSong) targetQueue.unshift(currentPlayingSong);
+      if (currentPlayingSong && !isSongBlocked(currentPlayingSong, appConfig.sysConfig.BlockedSongs)) {
+        targetQueue.unshift(currentPlayingSong);
+      }
       setGlobalStatus(`⚡ 插队: ${newSong.SongName}`);
       const playbackConfirmed = await playSongNow(newSong, 'interrupt');
       if (!playbackConfirmed) {
         if (playerChanged()) return await rejectChangedPlayer();
+        if (blocked()) return await rejectRequest(blockedReason);
         targetQueue.unshift(newSong);
         enqueued = true;
       }
@@ -5445,12 +5617,11 @@ async function tryRequestSong(
 
     if (mode === 'play_now') {
       clearRecentQqGuardedCompletion();
-      await waitForManagedPlayerActionSettlement();
-      if (playerChanged()) return await rejectChangedPlayer();
       setGlobalStatus(`▶️ 立即: ${newSong.SongName}`);
       const playbackConfirmed = await playSongNow(newSong);
       if (!playbackConfirmed) {
         if (playerChanged()) return await rejectChangedPlayer();
+        if (blocked()) return await rejectRequest(blockedReason);
         targetQueue.unshift(newSong);
         enqueued = true;
       }
@@ -5709,6 +5880,30 @@ async function handleDanmaku(
 // ==========================================
 // 主播队列操作（悬浮窗按钮与拖拽）
 // ==========================================
+async function removeBlockedQueueSongs(): Promise<void> {
+  const rules = appConfig.sysConfig.BlockedSongs;
+  if (!rules.length) return;
+  if (recentQqGuardedCompletion && isSongBlocked(recentQqGuardedCompletion.song, rules)) {
+    clearRecentQqGuardedCompletion();
+  }
+  const previousHead = targetQueue[0];
+  const remaining = targetQueue.filter(song => !isSongBlocked(song, rules));
+  const removed = targetQueue.length - remaining.length;
+  if (!removed) return;
+  targetQueue = remaining;
+  if (skipForcePlayOnceSong && !targetQueue.includes(skipForcePlayOnceSong)) clearSkipForcePlayOnce();
+  writeLog(`[禁播] 已移出 ${removed} 首待播歌曲`, 'Yellow');
+  if (previousHead !== targetQueue[0]) {
+    // With a replacement head, reconciliation only re-arms the guard.
+    // Some native queues still contain the previously inserted song.
+    if (targetQueue.length && registeredNextGuardSongIdentity === getQueueSongIdentity(previousHead)
+      && !connectorOwnsQqLogicalNext()) {
+      rememberCancelledNativeNext(previousHead);
+    }
+    await reconcileQueueHeadAfterMutation(previousHead, '禁播歌曲');
+  }
+}
+
 interface QueueActionResult {
   success: boolean;
   message?: string;
@@ -5803,6 +5998,9 @@ async function applyQueueAction(doc: Record<string, any>): Promise<QueueActionRe
         if (!currentPlayingSong) return { success: false, message: '当前没有正在播放的点歌' };
         if (expectedCurrent !== null && !matchesCurrentSong(currentPlayingSong, expectedCurrent)) {
           return { success: false, message: '当前歌曲已变化，未执行操作' };
+        }
+        if (isSongBlocked(currentPlayingSong, appConfig.sysConfig.BlockedSongs)) {
+          return { success: false, message: '该歌曲已被主播禁播' };
         }
         // Returning the current request to the queue starts a fresh
         // guard cycle, even when the same song object is reused.
@@ -6339,6 +6537,14 @@ function getExternalApiPort(): number {
   return DEFAULT_EXTERNAL_API_PORT;
 }
 
+const obsLyricsHost = createObsLyricsHost({
+  getTrack: getLyricsTrack,
+  getPlayback: readObsLyricsPlayback,
+  loadLyrics: loadNeteaseLyrics,
+  getBackground: () => appConfig.sysConfig?.LyricsBackground,
+  getAppearance: () => appConfig.sysConfig?.LyricsAppearance
+});
+
 const externalApi = createExternalApiServer({
   getSettings: () => ({
     httpEnabled: appConfig.sysConfig?.ExternalHttpEnabled === true,
@@ -6348,7 +6554,8 @@ const externalApi = createExternalApiServer({
   appVersion: app.getVersion(),
   buildState: buildExternalState,
   getOverlayPublicState: () => getOverlayModManager().getPublicState(),
-  serveOverlay: (req, res, pathname) => obsOverlayHost.serve(req, res, pathname),
+  serveOverlay: async (req, res, pathname) => obsLyricsHost.serve(req, res, pathname)
+    || obsOverlayHost.serve(req, res, pathname),
   log: writeLog
 });
 
@@ -7050,6 +7257,11 @@ async function startBackendServer(): Promise<void> {
           updatePlayerCurrentTrack('', '');
           writeLog(`>>> [系统] 已切换到 ${getSelectedPlayerLabel()}，旧播放器的待播队列已清空`, 'Cyan');
           await startPlayerRadar();
+        } else if (body.sysConfig?.BlockedSongs !== undefined) {
+          // Remove matching requests synchronously. Connector delays must not block config saves.
+          void removeBlockedQueueSongs().catch(error => {
+            writeLog(`[禁播] 同步播放器失败: ${error?.message || error}`, 'Yellow');
+          });
         }
 
         const nextExternalSettings = JSON.stringify({
@@ -7719,6 +7931,7 @@ if (hasSingleInstanceLock) app.whenReady().then(() => {
 
 app.on('before-quit', () => {
   applicationQuitRequested = true;
+  stopLyricsMediaSession();
   dynamicCoverService.dispose();
   if (connectorMaintenanceTimer) {
     clearInterval(connectorMaintenanceTimer);

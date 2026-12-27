@@ -6,6 +6,7 @@ import ts from 'typescript';
 import { AVATAR_PLACEHOLDER } from '../electron/bili-avatar-cache.ts';
 import { canRequestWithGiftCredits, consumeGiftRequestCredit } from '../electron/gift-request-credit-policy.ts';
 import { countQueuedRequestsByViewer } from '../electron/queue-action-policy.ts';
+import { isSongBlocked } from '../electron/blocked-songs.ts';
 import {
   MAX_REQUEST_NOTIFICATIONS,
   RequestNotificationStore,
@@ -117,7 +118,7 @@ function fixture(overrides = {}) {
   const context = vm.createContext({
     Date: { now: () => now }, setTimeout() {}, parseRequestNotificationCommand,
     requestNotificationStore: { publish: input => store.publish(input, now), remove: id => store.remove(id) },
-    playerManager: { search: async () => [track] },
+    playerManager: { search: async () => [track] }, isSongBlocked,
     getSelectedPlayerKey: () => 'netease', getSelectedPlayerLabel: () => '播放器',
     playerSelectionEpoch: 0, playerControlNotice: null, randomUUID: () => `request-${++requestSequence}`,
     getBiliAvatar: async () => 'avatar', getNcmSongCover: async () => 'cover',
@@ -523,6 +524,63 @@ test('super users, 插队, 立即点歌, local tests and viewers without a UID a
   const guest = fixture(atLimit('0'));
   await guest.handle('点歌 搜索词', { ...user, uid: '0' });
   assert.equal(guest.notices()[0].kind, 'success');
+});
+
+test('bans apply to the resolved song for every command, super users and local tests', async () => {
+  const config = { BlockedSongs: [{ title: track.title, artist: track.artist }] };
+  for (const message of ['点歌 id=123456', '置顶点歌 别名', '插队点歌 分享链接', '立即点歌 关键词']) {
+    const f = fixture({
+      appConfig: { sysConfig: config }, isConfiguredSuperUser: () => true,
+      currentPlayingSong: { SongName: '当前歌曲' }, isPlaying: true,
+      cancelledNativeNextSongs: new Map([[track.id, true]])
+    });
+    await f.handle(message);
+    assert.equal(f.notices()[0].kind, 'error');
+    assert.match(f.notices()[0].message, /禁播/);
+    assert.equal(f.context.targetQueue.length, 0);
+    assert.equal(f.context.cancelledNativeNextSongs.has(track.id), true);
+  }
+  const local = fixture({ appConfig: { sysConfig: config } });
+  const result = await local.context.tryRequestSong(user, '测试', 'play_now');
+  assert.equal(result.success, false);
+  assert.match(result.message, /禁播/);
+  assert.equal(local.notices().length, 0);
+});
+
+test('a ban saved during an immediate request prevents playback and queue fallback', async () => {
+  for (const phase of ['waitForManagedPlayerActionSettlement', 'playSongNow']) {
+    const pending = deferred();
+    let calls = 0;
+    const f = fixture({
+      playSongNow: async () => { calls++; return true; },
+      [phase]: () => pending.promise
+    });
+    const result = f.context.tryRequestSong(user, '搜索词', 'play_now', f.feedback());
+    await flush();
+    f.context.appConfig.sysConfig.BlockedSongs = [{ title: track.title, artist: '' }];
+    pending.resolve(false);
+    assert.match((await result).message, /禁播/);
+    assert.equal(calls, 0);
+    assert.equal(f.context.targetQueue.length, 0);
+  }
+});
+
+test('a blocked request keeps gift credit and cooldown, and unblocking works immediately', async () => {
+  const f = fixture({
+    appConfig: { sysConfig: { BlockedSongs: [{ title: track.title, artist: '' }], Cooldowns: { Normal: 60 } } },
+    giftRequestCredits: new Map([['1', 1]]),
+    getGiftRequirementForGuardLevel: () => ({ tier: 'Normal', requirement: { giftName: '小花花', giftId: '' } }),
+    canRequestWithGiftCredits, consumeGiftRequestCredit
+  });
+  await f.handle('点歌 搜索词');
+  assert.match(f.notices()[0].message, /禁播/);
+  assert.equal(f.context.giftRequestCredits.get('1'), 1);
+  assert.equal(f.context.userCooldowns.has('1'), false);
+  f.context.appConfig.sysConfig.BlockedSongs = [];
+  await f.handle('点歌 搜索词');
+  assert.equal(f.context.targetQueue.length, 1);
+  assert.equal(f.context.giftRequestCredits.has('1'), false);
+  assert.equal(f.context.userCooldowns.has('1'), true);
 });
 
 test('a request refused by the queue limit keeps its gift credit and starts no cooldown', async () => {

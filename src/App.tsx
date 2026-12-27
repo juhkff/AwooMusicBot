@@ -55,6 +55,11 @@ import DynamicCover from './DynamicCover';
 import DiagnosticsPanel from './DiagnosticsPanel';
 import { AdminToast, useAdminToast } from './components/AdminToast';
 import NumberField from './components/NumberField';
+import BlockedSongsPanel from './components/BlockedSongsPanel';
+import LyricsWindow from './components/LyricsWindow';
+import LyricsAppearanceControls from './components/LyricsAppearanceControls';
+import { normalizeLyricsAppearance } from './lyrics-appearance';
+import { normalizeLyricsBackground } from './lyrics';
 import LogsPanel from './components/LogsPanel';
 import { sameJson, usePolling } from './hooks/usePolling';
 import { clampOverlaySize } from './overlay-size-policy';
@@ -1317,6 +1322,7 @@ const OverlayWidget: React.FC<OverlayWidgetProps> = ({ onToggleAdmin }) => {
                             {isElectron && <div className="overlay-window-controls no-drag" aria-label="窗口操作">
                                 <button onClick={handleAlwaysOnTopToggle} aria-pressed={alwaysOnTop} aria-label={alwaysOnTop ? '取消窗口置顶' : '保持窗口置顶'} title={alwaysOnTop ? '取消窗口置顶' : '保持窗口置顶'}><UiIcon name="pin" /></button>
                                 <button onClick={toggleColorMode} aria-label={`切换到${colorMode === 'dark' ? '浅色' : '深色'}模式`} title={colorMode === 'dark' ? '切换到浅色模式' : '切换到深色模式'}><UiIcon name={colorMode === 'dark' ? 'moon' : 'sun'} /></button>
+                                {electronAPI?.openLyrics && <button onClick={electronAPI.openLyrics} aria-label="打开歌词窗口" title="打开歌词窗口"><UiIcon name="music" /></button>}
                                 <button onClick={onToggleAdmin} aria-label="控制面板" title="控制面板"><UiIcon name="settings" /></button>
                                 <button onClick={handleWindowMinimize} aria-label="最小化" title="最小化"><UiIcon name="minimize" /></button>
                                 <button onClick={handleWindowClose} className="overlay-close" aria-label="关闭点歌机" title="关闭点歌机"><UiIcon name="close" /></button>
@@ -3642,6 +3648,9 @@ const AdminWidget: React.FC = () => {
     const configuredExternalApiPort = finiteNumberOr(config?.config?.ExternalApiPort, 5556);
     const internalApiPortsInUse = [internalApiRequestedPort, internalApiActualPort].filter(port => port > 0);
     const modObsUrl = `http://127.0.0.1:${externalApiPort}/overlay/`;
+    const lyricsObsUrl = `http://127.0.0.1:${externalApiPort}/lyrics/`;
+    const lyricsBackground = normalizeLyricsBackground(config?.config?.LyricsBackground);
+    const lyricsAppearance = normalizeLyricsAppearance(config?.config?.LyricsAppearance);
     const currentStatusSong = config?.current as SongInfo | null | undefined;
     const roomConnection = config?.roomConnection || {
         requestedRoomId: Number(config?.requestedRoomId || config?.roomId || 0),
@@ -4004,6 +4013,37 @@ const AdminWidget: React.FC = () => {
                                                         {overlayMods?.active ? `${overlayMods.active.name} · v${overlayMods.active.version}` : '正在读取…'}
                                                     </div>
                                                 </div>
+                                            </div>
+                                            <div className="mt-3 rounded-xl border border-cyan-400/20 bg-black/20 p-3">
+                                                <h4 className="mb-1 text-xs font-bold text-cyan-200">直播歌词浏览器捕捉</h4>
+                                                <p className="mb-2 text-xs text-gray-400">把它作为单独的浏览器来源添加。原文和可用的中文译文上下排列，随歌曲进度更新。</p>
+                                                <div className="flex items-center gap-2">
+                                                    <div className="min-w-0 flex-1 truncate font-mono text-sm text-cyan-200 select-all">{lyricsObsUrl}</div>
+                                                    <button onClick={() => void copyAddress(lyricsObsUrl, '✅ 已复制直播歌词地址')} className="shrink-0 rounded-lg border border-cyan-400/25 bg-cyan-500/15 px-3 py-2 text-xs font-bold text-cyan-200 hover:bg-cyan-500/25">复制歌词地址</button>
+                                                </div>
+                                                <LyricsAppearanceControls
+                                                    appearance={lyricsAppearance}
+                                                    background={lyricsBackground}
+                                                    onAppearanceChange={change => updateSysConfig(current => ({
+                                                        ...current,
+                                                        LyricsAppearance: { ...normalizeLyricsAppearance(current.LyricsAppearance), ...change }
+                                                    }))}
+                                                    onBackgroundChange={change => updateSysConfig(current => ({
+                                                        ...current,
+                                                        LyricsBackground: { ...normalizeLyricsBackground(current.LyricsBackground), ...change }
+                                                    }))}
+                                                />
+                                                <button onClick={() => void copyAddress(`${lyricsObsUrl}?preview=1`, '✅ 已复制歌词预览地址，请在普通浏览器打开')} className="mt-3 text-xs text-cyan-200 underline">复制预览地址</button>
+                                                <details className="mt-3 text-xs text-gray-400">
+                                                    <summary className="cursor-pointer">网易云没有提供播放进度时</summary>
+                                                    <p className="my-2">可以用网易云热键工具启动网易云。点歌机仅从它已开启的本机端口读取播放进度。</p>
+                                                    <label className="flex items-center gap-2">
+                                                        网易云本机进度端口
+                                                        <NumberField integer min={1024} max={65535} value={config.config.NeteaseLyricsPort ?? 9229}
+                                                            onCommit={port => updateSysConfig(current => ({ ...current, NeteaseLyricsPort: port }))}
+                                                            className="w-24 rounded-lg border border-white/10 p-1.5" />
+                                                    </label>
+                                                </details>
                                             </div>
 
                                             {!config.externalApi?.httpEnabled && (
@@ -4788,6 +4828,12 @@ const AdminWidget: React.FC = () => {
                                             </p>
                                         </div>
                                     </div>
+
+                                    <BlockedSongsPanel
+                                        songs={config.config.BlockedSongs ?? []}
+                                        current={currentStatusSong}
+                                        onChange={songs => updateSysConfig(current => ({ ...current, BlockedSongs: songs }))}
+                                    />
 
                                     <div className="bg-white/5 p-6 rounded-xl border border-pink-500/20 space-y-5 mb-6">
                                         <div className="border-b border-white/10 pb-3 flex flex-col gap-3 lg:flex-row lg:items-start lg:justify-between">
@@ -5679,6 +5725,7 @@ const AdminWidget: React.FC = () => {
 
 const App: React.FC = () => {
     const params = new URLSearchParams(window.location.search);
+    if (params.get('lyrics') === 'true' && electronAPI?.getLyricsState) return <LyricsWindow />;
     const isAdmin = params.get('admin') === 'true';
 
     if (isAdmin) {

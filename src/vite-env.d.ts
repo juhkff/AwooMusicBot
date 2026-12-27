@@ -7,6 +7,10 @@ interface Window {
     getOverlayAlwaysOnTop?: () => boolean;
     setOverlayAlwaysOnTop?: (enabled: boolean) => boolean;
     openAdmin: (tab?: string) => void;
+    openLyrics?: () => void;
+    getLyricsState?: () => Promise<import('./lyrics').LyricsState>;
+    listLyricsFonts?: () => Promise<import('./lyrics-appearance').LocalLyricFont[]>;
+    getNeteaseLyrics?: (id: string) => Promise<import('./lyrics').NeteaseLyricsResult>;
     openExternal: (url: string) => Promise<void>;
     claimWelcomeHint: (legacyHintWasShown: boolean) => Promise<boolean>;
     onAdminNavigate: (callback: (tab: string) => void) => () => void;

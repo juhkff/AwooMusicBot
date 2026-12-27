@@ -4,6 +4,7 @@ import vm from 'node:vm';
 import ts from 'typescript';
 import path from 'node:path';
 import { extractFunctions, readSource, sliceBetween } from './helpers/source.mjs';
+import { isSongBlocked } from '../electron/blocked-songs.ts';
 import {
   COOLDOWN_TIERS,
   MAX_QUEUED_SONGS_PER_USER,
@@ -19,6 +20,22 @@ import {
 
 const ENV = { envInternalPort: 6100 };
 
+test('blocked songs default to empty, deduplicate by normalized title and artist and survive reload', () => {
+  assert.deepEqual(normalizeSysConfig({}).BlockedSongs, []);
+  assert.deepEqual(normalizeSysConfig({ BlockedSongs: 'invalid' }).BlockedSongs, []);
+  const saved = normalizeSysConfig({ BlockedSongs: [
+    null, 3, {}, { title: '  ' }, { title: 1 }, { title: '歌', artist: 123 },
+    { title: ' Ａ Song ', artist: ' 歌 手 ' }, { title: 'aSong', artist: '歌手' },
+    { title: '同名曲' }
+  ] });
+  const rules = normalizeSysConfig(JSON.parse(JSON.stringify(saved))).BlockedSongs;
+  assert.deepEqual(rules, [{ title: 'Ａ Song', artist: '歌 手' }, { title: '同名曲', artist: '' }]);
+  assert.ok(isSongBlocked({ title: 'a song', artist: '歌手' }, rules));
+  assert.ok(isSongBlocked({ SongName: '同名 曲', ArtistName: '另一位' }, rules));
+  assert.equal(isSongBlocked({ title: 'a song', artist: '另一位' }, rules), false);
+  assert.equal(isSongBlocked({ title: '同名曲 (Live)' }, rules), false);
+});
+
 test('defaults are complete, include the dynamic cover switch and are never shared', () => {
   const defaults = createDefaultSysConfig(ENV);
   assert.deepEqual(defaults, {
@@ -26,6 +43,10 @@ test('defaults are complete, include the dynamic cover switch and are never shar
     FoliaToken: '',
     Cooldowns: { Normal: 0, Captain: 0, Admiral: 0, Governor: 0 },
     MaxQueuedSongsPerUser: 0,
+    BlockedSongs: [],
+    LyricsBackground: { color: '#000000', opacity: 15 },
+    LyricsAppearance: { color: '#f7f5ff', font: 'system', fontFamily: 'Microsoft YaHei', size: 50, weight: 600, align: 'center', effect: 'shadow' },
+    NeteaseLyricsPort: 9229,
     GiftRequestRequirements: {
       Normal: { giftName: '', giftId: '' },
       Captain: { giftName: '', giftId: '' },
@@ -50,6 +71,7 @@ test('defaults are complete, include the dynamic cover switch and are never shar
   const other = createDefaultSysConfig(ENV);
   other.Cooldowns.Normal = 9;
   other.SuperUsers.push('someone');
+  other.BlockedSongs.push({ title: '测试歌', artist: '' });
   other.GiftRequestRequirements.Normal.giftId = '1';
   assert.deepEqual(createDefaultSysConfig(ENV), defaults);
 

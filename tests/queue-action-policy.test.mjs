@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
 import test from 'node:test';
 import vm from 'node:vm';
 import ts from 'typescript';
 import * as policy from '../electron/queue-action-policy.ts';
+import { isSongBlocked } from '../electron/blocked-songs.ts';
+import { isSuccessfulPlayerResult } from '../electron/players/types.ts';
+import { extractFunctions } from './helpers/source.mjs';
 import { RequestNotificationStore } from '../electron/request-notifications.ts';
 
 const { matchesCurrentSong, resolveQueueActionTarget, isQueueIndex } = policy;
@@ -97,11 +99,9 @@ test('a viewer\'s waiting requests are counted by OrderedByUid, never the one al
 
 // The real /api/queue/action implementation, extracted from main.ts and run
 // against an inert queue without Electron, sockets or a player.
-const main = fs.readFileSync(new URL('../electron/main.ts', import.meta.url), 'utf8');
-const parsed = ts.createSourceFile('main.ts', main, ts.ScriptTarget.Latest, true);
-const declaration = parsed.statements.find(value => ts.isFunctionDeclaration(value) && value.name?.text === 'applyQueueAction');
-assert.ok(declaration, 'applyQueueAction');
-const compiled = ts.transpileModule(declaration.getText(parsed), {
+const compiled = ts.transpileModule(extractFunctions('electron/main.ts', [
+  'applyQueueAction', 'removeBlockedQueueSongs', 'executePlayerCommand'
+]), {
   compilerOptions: { target: ts.ScriptTarget.ES2020, module: ts.ModuleKind.CommonJS }
 }).outputText;
 
@@ -110,6 +110,7 @@ function fixture(queue, overrides = {}) {
   const calls = { reconciled: [], played: [], next: 0, status: [] };
   const context = vm.createContext({
     ...policy,
+    isSongBlocked, appConfig: { sysConfig: { BlockedSongs: [] } }, recentQqGuardedCompletion: null,
     targetQueue: queue, currentPlayingSong: null, playerCurrentTrack: null,
     requestNotificationStore: { publish: input => store.publish(input, 1_000) },
     reconcileQueueHeadAfterMutation: async (previousHead, reason) => { calls.reconciled.push([previousHead?.Id, reason]); },
@@ -131,6 +132,43 @@ function fixture(queue, overrides = {}) {
     notices: () => store.snapshot(1_000)
   };
 }
+
+test('a ban during native insertion cancels its late acknowledgement and blocks later dispatches', async () => {
+  const item = song('r1', 'a', '1', '测试曲目');
+  const cancelled = [];
+  let calls = 0;
+  const f = fixture([], {
+    isSuccessfulPlayerResult, getSelectedPlayerKey: () => 'netease',
+    playerManager: { async execute() { calls++; return { outcome: 'applied' }; } },
+    connectorOwnsQqLogicalNext: () => false,
+    rememberCancelledNativeNext: request => cancelled.push(request)
+  });
+  const insertion = f.context.executePlayerCommand('InsertNext', item);
+  f.context.appConfig.sysConfig.BlockedSongs.push({ title: item.SongName, artist: '' });
+  assert.equal(await insertion, null);
+  assert.deepEqual(cancelled, [item]);
+  assert.equal(await f.context.executePlayerCommand('PlaySelected', item), null);
+  assert.equal(calls, 1);
+});
+
+test('saving bans prunes all matching requests, resyncs only a changed head and prevents requeue', async () => {
+  const a = song('r1', 'a', '1', '第一首');
+  const b = song('r2', 'b', '2', '第二首');
+  const c = song('r3', 'c', '3', '第三首');
+  const f = fixture([a, b, { ...a, RequestId: 'r4' }, c], { currentPlayingSong: c });
+  const rules = f.context.appConfig.sysConfig.BlockedSongs;
+  rules.push({ title: c.SongName, artist: '' });
+  await f.context.removeBlockedQueueSongs();
+  assert.deepEqual(f.queue(), ['a', 'b', 'a']);
+  assert.equal(f.calls.reconciled.length, 0);
+  assert.match((await f.run({ action: 'push_current_to_queue' })).message, /禁播/);
+  assert.equal(f.calls.next, 0);
+  rules.push({ title: a.SongName, artist: '' });
+  await f.context.removeBlockedQueueSongs();
+  assert.deepEqual(f.queue(), ['b']);
+  assert.deepEqual(f.calls.reconciled, [['a', '禁播歌曲']]);
+  assert.equal(f.context.currentPlayingSong, c);
+});
 
 test('admin delete removes the identified request and announces it as the streamer', async () => {
   const a = song('r1', 'a', '1', '第一首');

@@ -8,6 +8,7 @@ import * as anchor from '../electron/qq-playback-anchor-policy.ts';
 import * as compatibility from '../electron/qq-native-compatibility-policy.ts';
 import { managedActionExpirationAt } from '../electron/managed-action-lifetime-policy.ts';
 import { isSuccessfulPlayerResult } from '../electron/players/types.ts';
+import { isSongBlocked } from '../electron/blocked-songs.ts';
 
 // FB-20261102-A721B68F: the target was confirmed, yet every later request
 // remained behind the "waiting for immediate playback" latch. Exercise the
@@ -22,7 +23,8 @@ const names = [
   'cacheSongCover', 'getQueueSongIdentity', 'getNextGuardKey',
   'clearRegisteredNextGuard', 'getResultNextGuardId', 'clearSkipForcePlayOnce',
   'scheduleManagedActionExpiration', 'expireManagedAction',
-  'holdUnsupportedQqQueue', 'claimQueueHeadCorrection'
+  'holdUnsupportedQqQueue', 'claimQueueHeadCorrection', 'removeBlockedQueueSongs',
+  'reconcileQueueHeadAfterMutation', 'rememberCancelledNativeNext'
 ];
 const functions = names.map(name => {
   const declaration = parsed.statements.find(statement =>
@@ -68,7 +70,7 @@ function fixture({
   const timers = [];
   const context = vm.createContext({
     ...queue, ...anchor, ...compatibility, managedActionExpirationAt,
-    isSuccessfulPlayerResult, Date: { now: () => now },
+    isSuccessfulPlayerResult, isSongBlocked, Date: { now: () => now },
     setTimeout(callback, delay) { timers.push({ callback, due: now + delay }); },
     appConfig: { sysConfig: { PauseAfterRequests: false } },
     activePlayerSnapshot: { connected: true, player: playerKey,
@@ -97,7 +99,7 @@ function fixture({
     rememberQqGuardedCompletionIfEligible() {},
     replaceRecentQqGuardedCompletionForNewGuard() {},
     clearRecentQqGuardedCompletion() {}, clearQqGuardTerminalRecoveryOwnership() {},
-    clearDeferredQqInsert() {},
+    clearDeferredQqInsert() {}, syncDeferredQqInsertWithQueueHead() {},
     requestPlayerNext() { throw new Error('a confirmed request must not be skipped'); },
     pauseActivePlayerAfterRequests() { throw new Error('queue draining is not enabled'); },
     async executePlayerCommand(command, request) {
@@ -166,6 +168,23 @@ function fixture({
     }
   };
 }
+
+test('a newly blocked native insertion is skipped once with or without a replacement head', async () => {
+  for (const initialQueue of [[A], [A, B]]) {
+    const f = fixture({ initialQueue });
+    let skips = 0;
+    f.context.requestPlayerNext = async () => { skips++; return true; };
+    await f.context.guardNextSong(A);
+    f.context.appConfig.sysConfig.BlockedSongs = [{ title: A.SongName, artist: '' }];
+    await f.context.removeBlockedQueueSongs();
+    assert.equal(skips, 0);
+    assert.deepEqual(f.context.targetQueue, initialQueue.slice(1));
+    await f.observe(A);
+    assert.equal(skips, 1);
+    assert.equal(f.context.cancelledNativeNextSongs.size, 0);
+    assert.deepEqual(f.context.targetQueue, initialQueue.slice(1));
+  }
+});
 
 test('confirmed immediate target with an empty queue releases later NetEase insertions', async () => {
   const f = fixture();

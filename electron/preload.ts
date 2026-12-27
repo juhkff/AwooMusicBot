@@ -31,6 +31,10 @@ contextBridge.exposeInMainWorld('electronAPI', {
   getOverlayAlwaysOnTop,
   setOverlayAlwaysOnTop,
   openAdmin: (tab?: string) => ipcRenderer.send('open-admin', tab),
+  openLyrics: () => ipcRenderer.send('open-lyrics'),
+  getLyricsState: () => ipcRenderer.invoke('lyrics-state'),
+  listLyricsFonts: () => ipcRenderer.invoke('lyrics-system-fonts'),
+  getNeteaseLyrics: (id: string) => ipcRenderer.invoke('netease-lyrics', id),
   openExternal: (url: string) => ipcRenderer.invoke('open-external', url),
   claimWelcomeHint: (legacyHintWasShown: boolean) =>
     ipcRenderer.invoke('claim-welcome-hint', legacyHintWasShown),

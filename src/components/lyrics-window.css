@@ -1,0 +1,68 @@
+.lyrics-window {
+    --lyrics-bg: #f5faff;
+    --lyrics-text: #162b43;
+    --lyrics-muted: #486481;
+    --lyrics-active: #0b66ac;
+    --lyrics-line: #cdddec;
+    display: flex;
+    flex-direction: column;
+    height: 100dvh;
+    overflow: hidden;
+    background: var(--lyrics-bg);
+    color: var(--lyrics-text);
+    font-family: system-ui, "Microsoft YaHei UI", sans-serif;
+}
+
+.lyrics-window[data-color-mode="dark"] {
+    --lyrics-bg: #0c1423;
+    --lyrics-text: #edf6ff;
+    --lyrics-muted: #a8bdd1;
+    --lyrics-active: #97daff;
+    --lyrics-line: #293d53;
+}
+
+.lyrics-header, .lyrics-footer {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 12px 16px;
+}
+
+.lyrics-header { border-bottom: 1px solid var(--lyrics-line); }
+.lyrics-track { min-width: 0; }
+.lyrics-track h1, .lyrics-track p { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.lyrics-track h1 { font-size: 15px; font-weight: 650; }
+.lyrics-track p, .lyrics-footer, .lyrics-message { color: var(--lyrics-muted); font-size: 12px; }
+.lyrics-message { padding: 8px 16px 0; }
+.lyrics-import, .lyrics-actions button {
+    border: 1px solid var(--lyrics-line);
+    border-radius: 7px;
+    color: var(--lyrics-active);
+    padding: 4px 9px;
+    font-size: 12px;
+    cursor: pointer;
+    white-space: nowrap;
+}
+.lyrics-import { position: relative; }
+.lyrics-import input { position: absolute; inset: 0; opacity: 0; width: 100%; cursor: pointer; z-index: 1; }
+.lyrics-import:focus-within, .lyrics-actions button:focus-visible {
+    outline: 2px solid var(--lyrics-active);
+    outline-offset: 2px;
+}
+.lyrics-empty {
+    flex: 1;
+    display: grid;
+    place-items: center;
+    text-align: center;
+    padding: 16px;
+    color: var(--lyrics-muted);
+    font-size: 14px;
+}
+.lyrics-window .lyrics-display {
+    flex: 1;
+    min-height: 0;
+    height: auto;
+}
+.lyrics-footer { border-top: 1px solid var(--lyrics-line); flex-wrap: wrap; }
+.lyrics-actions { display: flex; gap: 6px; flex-wrap: wrap; }

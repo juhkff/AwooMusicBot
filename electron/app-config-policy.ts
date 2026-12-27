@@ -1,3 +1,6 @@
+import { normalizeBlockedSongs, type BlockedSong } from './blocked-songs.ts';
+import { normalizeLyricsBackground, type LyricsBackground } from '../src/lyrics.ts';
+import { normalizeLyricsAppearance, type LyricsAppearance } from '../src/lyrics-appearance.ts';
 import {
   createEmptyGiftRequestRequirements,
   normalizeGiftRequestRequirements,
@@ -68,6 +71,10 @@ export interface SysConfig {
   FoliaToken: string;
   Cooldowns: Cooldowns;
   MaxQueuedSongsPerUser: number;
+  BlockedSongs: BlockedSong[];
+  LyricsBackground: LyricsBackground;
+  LyricsAppearance: LyricsAppearance;
+  NeteaseLyricsPort: number;
   GiftRequestRequirements: GiftRequestRequirements;
   IdleWaitNext: boolean;
   ShowPlayerCurrentTrack: boolean;
@@ -141,6 +148,10 @@ export function createDefaultSysConfig(options: SysConfigOptions = {}): SysConfi
     FoliaToken: '',
     Cooldowns: createDefaultCooldowns(),
     MaxQueuedSongsPerUser: 0,
+    BlockedSongs: [],
+    LyricsBackground: normalizeLyricsBackground(undefined),
+    LyricsAppearance: normalizeLyricsAppearance(undefined),
+    NeteaseLyricsPort: 9229,
     GiftRequestRequirements: createEmptyGiftRequestRequirements(),
     IdleWaitNext: true,
     ShowPlayerCurrentTrack: true,
@@ -319,6 +330,10 @@ export function normalizeSysConfig(
     FoliaToken: normalizeFoliaToken(source.FoliaToken),
     Cooldowns: normalizeCooldowns(source.Cooldowns),
     MaxQueuedSongsPerUser: normalizeMaxQueuedSongsPerUser(source.MaxQueuedSongsPerUser),
+    BlockedSongs: normalizeBlockedSongs(source.BlockedSongs),
+    LyricsBackground: normalizeLyricsBackground(source.LyricsBackground),
+    LyricsAppearance: normalizeLyricsAppearance(source.LyricsAppearance),
+    NeteaseLyricsPort: normalizeLocalApiPort(source.NeteaseLyricsPort, 9229),
     GiftRequestRequirements: normalizeGiftRequestRequirements(source.GiftRequestRequirements),
     // Each boolean keeps the reading the rest of the app applies to it.
     IdleWaitNext: source.IdleWaitNext !== false,
