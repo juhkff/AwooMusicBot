@@ -33,6 +33,7 @@ interface WindowsNeteaseProcessRuntimeOptions {
   execute?: NeteaseProcessCommandRunner;
   onLog?: (message: string) => void;
   platform?: NodeJS.Platform;
+  currentSessionOnly?: boolean;
 }
 
 interface NeteaseUpdateProcessControllerOptions {
@@ -305,25 +306,26 @@ export class WindowsNeteaseProcessRuntime implements NeteaseProcessRuntime {
   private readonly execute: NeteaseProcessCommandRunner;
   private readonly onLog: (message: string) => void;
   private readonly platform: NodeJS.Platform;
+  private readonly currentSessionOnly: boolean;
 
   constructor(options: WindowsNeteaseProcessRuntimeOptions = {}) {
     this.execute = options.execute || executeFileText;
     this.onLog = options.onLog || (() => {});
     this.platform = options.platform || process.platform;
+    this.currentSessionOnly = options.currentSessionOnly === true;
   }
 
   async listProcesses(): Promise<NeteaseProcessInfo[]> {
     if (this.platform !== 'win32') return [];
 
-    const powershell = getWindowsPowerShellPath();
     const attempts = [
       {
         name: 'CIM',
-        script: buildCimProcessQueryScript()
+        script: buildCimProcessQueryScript(this.currentSessionOnly)
       },
       {
         name: 'WMI',
-        script: buildWmiProcessQueryScript()
+        script: buildWmiProcessQueryScript(this.currentSessionOnly)
       }
     ];
     const failures: string[] = [];
@@ -331,17 +333,7 @@ export class WindowsNeteaseProcessRuntime implements NeteaseProcessRuntime {
     for (let index = 0; index < attempts.length; index += 1) {
       const attempt = attempts[index];
       try {
-        const result = await this.execute(
-          powershell,
-          [
-            '-NoLogo',
-            '-NoProfile',
-            '-NonInteractive',
-            '-Command',
-            attempt.script
-          ],
-          8000
-        );
+        const result = await this.runPowerShell(attempt.script, 8000);
         return parseNeteaseProcessList(result.stdout);
       } catch (error: unknown) {
         failures.push(`${attempt.name}: ${getProcessQueryDiagnostic(error)}`);
@@ -358,6 +350,14 @@ export class WindowsNeteaseProcessRuntime implements NeteaseProcessRuntime {
     throw new NeteaseProcessControlError(
       '网易云进程检测失败；已尝试 CIM 和 WMI 路径；'
         + failures.join('；')
+    );
+  }
+
+  runPowerShell(script: string, timeout: number) {
+    return this.execute(
+      getWindowsPowerShellPath(),
+      ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script],
+      timeout
     );
   }
 
@@ -380,9 +380,9 @@ export class WindowsNeteaseProcessRuntime implements NeteaseProcessRuntime {
     }));
   }
 
-  async launch(executablePath: string): Promise<void> {
+  async launch(executablePath: string, args: string[] = []): Promise<void> {
     await new Promise<void>((resolve, reject) => {
-      const child = spawn(executablePath, [], {
+      const child = spawn(executablePath, args, {
         cwd: path.dirname(executablePath),
         detached: true,
         stdio: 'ignore'
@@ -435,10 +435,15 @@ function buildProcessQueryScript(query: string): string {
   ].join('; ');
 }
 
-function buildCimProcessQueryScript(): string {
+function currentSessionFilter(enabled: boolean): string {
+  return enabled ? '| Where-Object SessionId -eq ([Diagnostics.Process]::GetCurrentProcess().SessionId) ' : '';
+}
+
+function buildCimProcessQueryScript(currentSessionOnly: boolean): string {
   return buildProcessQueryScript(
     '$items = @(Get-CimInstance Win32_Process '
       + '-Filter "Name = \'cloudmusic.exe\'" -ErrorAction Stop '
+      + currentSessionFilter(currentSessionOnly)
       + '| ForEach-Object { '
       + '[pscustomobject]@{ processId = [int]$_.ProcessId; '
       + 'parentProcessId = [int]$_.ParentProcessId; '
@@ -447,10 +452,11 @@ function buildCimProcessQueryScript(): string {
   );
 }
 
-function buildWmiProcessQueryScript(): string {
+function buildWmiProcessQueryScript(currentSessionOnly: boolean): string {
   return buildProcessQueryScript(
     '$items = @(Get-WmiObject -Class Win32_Process '
       + '-Filter "Name = \'cloudmusic.exe\'" -ErrorAction Stop '
+      + currentSessionFilter(currentSessionOnly)
       + '| ForEach-Object { '
       + '[pscustomobject]@{ processId = [int]$_.ProcessId; '
       + 'parentProcessId = [int]$_.ParentProcessId; '

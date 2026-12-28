@@ -371,6 +371,7 @@ function maintenanceHarness({ selected = 'qqmusic', statuses = [], isolated = fa
       return context.autoRepairResult;
     },
     connectorMaintenanceRunning: false,
+    neteaseLyricsLaunchInFlight: false,
     deferredConnectorUpdate: null,
     deferredConnectorRestartTimer: null,
     deferredConnectorRestartInFlight: null,
@@ -424,6 +425,13 @@ function disconnectingUpdate(f, id = 'qqmusic', version = '1.0.2') {
     };
   };
 }
+
+test('background maintenance waits while NetEase is starting for lyrics', async () => {
+  const f = maintenanceHarness({ selected: 'netease', statuses: [status('netease')] });
+  f.context.neteaseLyricsLaunchInFlight = true;
+  await f.run();
+  assert.deepEqual(f.calls, []);
+});
 
 test('maintenance updates the selected connector first and one failure never stops the rest', async () => {
   const f = maintenanceHarness({

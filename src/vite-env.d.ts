@@ -10,6 +10,7 @@ interface Window {
     openLyrics?: () => void;
     getLyricsState?: () => Promise<import('./lyrics').LyricsState>;
     listLyricsFonts?: () => Promise<import('./lyrics-appearance').LocalLyricFont[]>;
+    launchNeteaseForLyrics?: () => Promise<import('../electron/netease-lyrics-launcher').NeteaseLyricsLaunchResult>;
     getNeteaseLyrics?: (id: string) => Promise<import('./lyrics').NeteaseLyricsResult>;
     openExternal: (url: string) => Promise<void>;
     claimWelcomeHint: (legacyHintWasShown: boolean) => Promise<boolean>;

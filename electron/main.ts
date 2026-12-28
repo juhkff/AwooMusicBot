@@ -205,6 +205,7 @@ import { createAppConfigStore, type AppConfigLoadResult } from './app-config-sto
 import { isSongBlocked } from './blocked-songs';
 import { startLyricsMediaSession } from './lyrics-media-session';
 import { createNeteaseLyricsTimeline } from './netease-lyrics-timeline';
+import { launchNeteaseForLyrics, type NeteaseLyricsLaunchResult } from './netease-lyrics-launcher';
 import { createNeteaseLyricsLoader } from './netease-lyrics';
 import type { LyricsState, LyricsTrack, NeteaseLyricsResult } from '../src/lyrics';
 import {
@@ -649,6 +650,7 @@ let overlayWindow: BrowserWindow | null = null;
 let lyricsWindow: BrowserWindow | null = null;
 let lyricsMediaSession: ReturnType<typeof startLyricsMediaSession> | null = null;
 let neteaseLyricsTimeline: { port: number; reader: ReturnType<typeof createNeteaseLyricsTimeline> } | null = null;
+let neteaseLyricsLaunchInFlight = false;
 let obsLyricsIdleTimer: ReturnType<typeof setTimeout> | null = null;
 const loadNeteaseLyrics = createNeteaseLyricsLoader();
 let overlayAlwaysOnTop = DEFAULT_OVERLAY_ALWAYS_ON_TOP;
@@ -1283,6 +1285,70 @@ ipcMain.handle('lyrics-system-fonts', event => {
     return [];
   }
   return listWindowsFonts();
+});
+ipcMain.handle('launch-netease-for-lyrics', async (event): Promise<NeteaseLyricsLaunchResult> => {
+  const win = adminWindow;
+  if (!win || event.sender !== win.webContents || event.senderFrame !== event.sender.mainFrame) {
+    return { status: 'error', message: '请从点歌机的控制面板启动网易云' };
+  }
+  if (process.platform !== 'win32') return { status: 'error', message: '网易云启动按钮仅适用于 Windows' };
+  if (neteaseLyricsLaunchInFlight) return { status: 'error', message: '正在检查网易云，请稍候' };
+  const ensureAvailable = () => {
+    if (applicationQuitRequested || win.isDestroyed() || getSelectedPlayerKey() !== 'netease') {
+      throw new Error('请保持控制面板打开，并在基础设置中选择网易云音乐');
+    }
+    if (updateInstallationGuard.componentId || connectorMaintenanceRunning || connectorAutoRepairInFlight
+        || connectorConnectionRecoveryInFlight) {
+      throw new Error('播放器正在维护或更新，请完成后再试');
+    }
+  };
+  neteaseLyricsLaunchInFlight = true;
+  try {
+    return await withPlayerConnectionRecoverySuppressed(async () => {
+      ensureAvailable();
+      const port = appConfig.sysConfig.NeteaseLyricsPort;
+      const track = getLyricsTrack();
+      if (track) {
+        if (readObsLyricsPlayback(track)) return { status: 'ready', port };
+        await new Promise(resolve => setTimeout(resolve, 900));
+        if (getLyricsTrack()?.id === track.id && readObsLyricsPlayback(track)) return { status: 'ready', port };
+      }
+      const result = await launchNeteaseForLyrics({
+        port,
+        ensureAvailable,
+        confirmRestart: async () => {
+          const choice = await dialog.showMessageBox(win, {
+            type: 'question',
+            title: '重新启动网易云',
+            message: '要重新启动网易云以同步歌词吗？',
+            detail: '播放会短暂停止，点歌机的待播队列会保留。',
+            buttons: ['取消', '重新启动'],
+            defaultId: 0,
+            cancelId: 0,
+            noLink: true
+          });
+          return choice.response === 1;
+        }
+      });
+      if (result.status === 'ready' || result.status === 'started') {
+        if (result.port !== appConfig.sysConfig.NeteaseLyricsPort) {
+          appConfig.sysConfig.NeteaseLyricsPort = result.port;
+          saveConfigNow();
+        }
+        if (result.status === 'started' && !isPlayerConnected && !playerConnecting
+            && !applicationQuitRequested && getSelectedPlayerKey() === 'netease') {
+          void reconnectPlayerBridge(false).catch(error => {
+            writeLog(`[直播歌词] 网易云连接器重连失败：${error instanceof Error ? error.message : '未知错误'}`, 'Yellow');
+          });
+        }
+      }
+      return result;
+    });
+  } catch (error) {
+    return { status: 'error', message: error instanceof Error ? error.message : '无法启动网易云' };
+  } finally {
+    neteaseLyricsLaunchInFlight = false;
+  }
 });
 ipcMain.handle('netease-lyrics', (event, id: unknown): Promise<NeteaseLyricsResult> | NeteaseLyricsResult => {
   if (!lyricsWindow || event.sender !== lyricsWindow.webContents || event.senderFrame !== event.sender.mainFrame
@@ -4072,7 +4138,7 @@ async function maintainPlayerConnectors(
   forceRefresh = false
 ): Promise<void> {
   if (!shouldRunAutomaticConnectorMaintenance(devUserDataDir)) return;
-  if (connectorMaintenanceRunning) return;
+  if (connectorMaintenanceRunning || neteaseLyricsLaunchInFlight) return;
   connectorMaintenanceRunning = true;
   let retrySoonMs: number | null = null;
   try {

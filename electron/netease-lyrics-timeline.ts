@@ -1,9 +1,8 @@
 import WebSocket from 'ws';
 import type { LyricsPlayback } from '../src/lyrics';
 
-// The same read-only playback fields used by the user's NetEase hotkey tool.
-// Read an already running local DevTools endpoint. This never starts NetEase,
-// opens a debug port, dispatches player commands or installs a page script.
+// Read the local playback timeline without dispatching player commands or
+// installing a page script.
 const readPlayback = `(() => {
   const root = document.getElementById('root');
   const key = root && Object.keys(root).find(key => key.startsWith('__reactContainer'));
@@ -65,6 +64,19 @@ export function parseNeteaseTimeline(sample: unknown, trackId: string, sampledAt
   return { positionMs: duration * 10 * percent, endMs: duration * 1000, sampledAt, rate: playing ? 1 : 0 };
 }
 
+export async function probeNeteaseLyricsEndpoint(port: number, signal?: AbortSignal): Promise<string | null> {
+  const timeout = AbortSignal.timeout(1000);
+  try {
+    const response = await fetch(`http://127.0.0.1:${port}/json/list`, {
+      redirect: 'error',
+      signal: signal ? AbortSignal.any([signal, timeout]) : timeout
+    });
+    return response.ok ? neteaseDebugTarget(await response.json(), port) : null;
+  } catch {
+    return null;
+  }
+}
+
 export function createNeteaseLyricsTimeline(port: number) {
   const controller = new AbortController();
   let socket: WebSocket | null = null;
@@ -75,11 +87,7 @@ export function createNeteaseLyricsTimeline(port: number) {
   let nextProbe = 0;
 
   async function connect() {
-    const response = await fetch(`http://127.0.0.1:${port}/json/list`, {
-      redirect: 'error',
-      signal: AbortSignal.any([controller.signal, AbortSignal.timeout(1000)])
-    });
-    const target = response.ok ? neteaseDebugTarget(await response.json(), port) : null;
+    const target = await probeNeteaseLyricsEndpoint(port, controller.signal);
     if (!target || controller.signal.aborted) return;
     const client = new WebSocket(target, { handshakeTimeout: 1000, maxPayload: 64 * 1024 });
     socket = client;

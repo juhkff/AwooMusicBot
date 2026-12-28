@@ -34,6 +34,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   openLyrics: () => ipcRenderer.send('open-lyrics'),
   getLyricsState: () => ipcRenderer.invoke('lyrics-state'),
   listLyricsFonts: () => ipcRenderer.invoke('lyrics-system-fonts'),
+  launchNeteaseForLyrics: () => ipcRenderer.invoke('launch-netease-for-lyrics'),
   getNeteaseLyrics: (id: string) => ipcRenderer.invoke('netease-lyrics', id),
   openExternal: (url: string) => ipcRenderer.invoke('open-external', url),
   claimWelcomeHint: (legacyHintWasShown: boolean) =>

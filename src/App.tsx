@@ -1784,6 +1784,7 @@ const AdminWidget: React.FC = () => {
     const [giftLearningNow, setGiftLearningNow] = useState(Date.now());
 
     const { toast: adminToast, showToast: showAdminToast } = useAdminToast();
+    const [launchingLyricsPlayer, setLaunchingLyricsPlayer] = useState(false);
     const [connectorStatuses, setConnectorStatuses] = useState<
         Partial<Record<NativeConnectorId, ConnectorStatus>>
     >({});
@@ -2705,6 +2706,33 @@ const AdminWidget: React.FC = () => {
         }) : previous);
         showAdminToast('✅ Mod UI 只读接口已启动');
     }, [persistSysConfig, showAdminToast, updateSysConfig]);
+
+    const handleLaunchLyricsPlayer = async () => {
+        if (launchingLyricsPlayer || !electronAPI?.launchNeteaseForLyrics) return;
+        setLaunchingLyricsPlayer(true);
+        try {
+            const saved = await persistSysConfig();
+            if (!saved.ok) {
+                showAdminToast('❌ 设置尚未保存，请重试');
+                return;
+            }
+            const result = await electronAPI.launchNeteaseForLyrics();
+            if (result.status === 'cancelled') return;
+            if (result.status === 'error') {
+                showAdminToast(`❌ ${result.message}`);
+                return;
+            }
+            updateSysConfig(current => current.NeteaseLyricsPort === result.port
+                ? current : { ...current, NeteaseLyricsPort: result.port });
+            showAdminToast(result.status === 'ready'
+                ? '✅ 网易云已可同步歌词'
+                : '✅ 已启动网易云，播放歌曲时会自动同步歌词');
+        } catch {
+            showAdminToast('❌ 启动请求失败，请重试');
+        } finally {
+            setLaunchingLyricsPlayer(false);
+        }
+    };
 
     const fetchConfig = useCallback(async (signal: AbortSignal) => {
         const configSavedAtRequest = savedConfigRevisionRef.current;
@@ -4021,6 +4049,14 @@ const AdminWidget: React.FC = () => {
                                                     <div className="min-w-0 flex-1 truncate font-mono text-sm text-cyan-200 select-all">{lyricsObsUrl}</div>
                                                     <button onClick={() => void copyAddress(lyricsObsUrl, '✅ 已复制直播歌词地址')} className="shrink-0 rounded-lg border border-cyan-400/25 bg-cyan-500/15 px-3 py-2 text-xs font-bold text-cyan-200 hover:bg-cyan-500/25">复制歌词地址</button>
                                                 </div>
+                                                <div className="mt-3 flex flex-wrap items-center gap-2">
+                                                    <button type="button" onClick={() => void handleLaunchLyricsPlayer()}
+                                                        disabled={launchingLyricsPlayer || !electronAPI?.launchNeteaseForLyrics || config.config.PlayerType !== 'NCM'}
+                                                        className="shrink-0 rounded-lg border border-cyan-400/25 bg-cyan-500/15 px-3 py-2 text-xs font-bold text-cyan-200 hover:bg-cyan-500/25 disabled:opacity-50">
+                                                        {launchingLyricsPlayer ? '正在检查网易云…' : '启动网易云并同步歌词'}
+                                                    </button>
+                                                    {config.config.PlayerType !== 'NCM' && <span className="text-xs text-gray-400">请先在基础设置选择网易云音乐</span>}
+                                                </div>
                                                 <LyricsAppearanceControls
                                                     appearance={lyricsAppearance}
                                                     background={lyricsBackground}
@@ -4035,8 +4071,8 @@ const AdminWidget: React.FC = () => {
                                                 />
                                                 <button onClick={() => void copyAddress(`${lyricsObsUrl}?preview=1`, '✅ 已复制歌词预览地址，请在普通浏览器打开')} className="mt-3 text-xs text-cyan-200 underline">复制预览地址</button>
                                                 <details className="mt-3 text-xs text-gray-400">
-                                                    <summary className="cursor-pointer">网易云没有提供播放进度时</summary>
-                                                    <p className="my-2">可以用网易云热键工具启动网易云。点歌机仅从它已开启的本机端口读取播放进度。</p>
+                                                    <summary className="cursor-pointer">网易云进度端口设置</summary>
+                                                    <p className="my-2">此端口仅供本机读取进度。启动时若端口被占用，点歌机会选择并保存可用端口。</p>
                                                     <label className="flex items-center gap-2">
                                                         网易云本机进度端口
                                                         <NumberField integer min={1024} max={65535} value={config.config.NeteaseLyricsPort ?? 9229}
